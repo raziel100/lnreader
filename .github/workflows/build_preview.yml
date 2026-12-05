@@ -1,0 +1,225 @@
+name: Build Preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Hash do commit específico (deixe vazio para usar o último commit)'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.commit_sha || 'latest' }}
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: write
+
+env:
+  CI: 'true'
+  EXPO_NO_TELEMETRY: '1'
+  NODE_ENV: 'production'
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  build-android:
+    name: APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set Up pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Set Up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Set Up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Configure Release Environment
+        env:
+          MYANIMELIST_CLIENT_ID: ${{ vars.MYANIMELIST_CLIENT_ID }}
+          ANILIST_CLIENT_ID: ${{ vars.ANILIST_CLIENT_ID }}
+        run: |
+          pnpm generate:env:release \
+            --build-type "GitHub Action" \
+            --node-env "production"
+
+      - name: Generate Native Android Project
+        run: |
+          pnpm exec expo prebuild \
+            --platform android \
+            --clean \
+            --no-install \
+            --non-interactive
+
+      - name: Update Gradle Wrapper
+        working-directory: android
+        run: ./gradlew wrapper --gradle-version latest
+
+      - name: Configure Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: enhanced
+          cache-read-only: >-
+            ${{ github.ref_name != github.event.repository.default_branch }}
+          cache-cleanup: on-success
+          add-job-summary: false
+
+      - name: Generate Preview Metadata
+        run: |
+          full_sha="$(git rev-parse HEAD)"
+          short_sha="$(git rev-parse --short=8 HEAD)"
+          base_version_name="$(node --print "require('./app.json').expo.version")"
+          base_version_code="$(node --print "require('./app.json').expo.android.versionCode")"
+
+          echo "TARGET_FULL_SHA=${full_sha}" >> "$GITHUB_ENV"
+          echo "TARGET_SHORT_SHA=${short_sha}" >> "$GITHUB_ENV"
+          echo "PRERELEASE_VERSION_CODE=$((base_version_code + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          echo "PRERELEASE_VERSION_NAME=${base_version_name}-pre.r${GITHUB_RUN_NUMBER}.${short_sha}" >> "$GITHUB_ENV"
+          echo "PRERELEASE_TAG=preview-r${GITHUB_RUN_NUMBER}-${short_sha}" >> "$GITHUB_ENV"
+          echo "PRERELEASE_APK_PREFIX=LNReader-r${GITHUB_RUN_NUMBER}-${short_sha}" >> "$GITHUB_ENV"
+
+      - name: Build Preview APKs (Split by ABI)
+        working-directory: android
+        run: |
+          mkdir -p app/build/intermediates/sourcemaps/react/preRelease
+
+          ./gradlew :app:assemblePreRelease \
+            --build-cache \
+            --parallel \
+            -PreleaseAbiSplits=true \
+            -PpreReleaseVersionCode="$PRERELEASE_VERSION_CODE" \
+            -PpreReleaseVersionName="$PRERELEASE_VERSION_NAME" \
+            --stacktrace
+
+          cd app/build/outputs/apk/preRelease
+          for apk in app-*-preRelease.apk; do
+            [ -e "$apk" ] || continue
+            abi="${apk#app-}"
+            abi="${abi%-preRelease.apk}"
+            mv "$apk" "${PRERELEASE_APK_PREFIX}-${abi}.apk"
+          done
+
+          if [ -e "app-preRelease.apk" ]; then
+            mv "app-preRelease.apk" "${PRERELEASE_APK_PREFIX}-universal.apk"
+          fi
+
+          ls -lh *.apk
+
+      - name: Generate Release Changelog
+        id: changelog
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { execSync } = require('child_process');
+            const fs = require('fs');
+            const targetSha = process.env.TARGET_FULL_SHA;
+            const targetShortSha = process.env.TARGET_SHORT_SHA;
+
+            const { data: releases } = await github.rest.repos.listReleases({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 10,
+            });
+
+            const previousRelease = releases.find(r => !r.draft);
+            let body = `**Preview Build** (\`${process.env.PRERELEASE_VERSION_NAME}\`)\n\n`;
+
+            if (!previousRelease) {
+              body += `Primeira build preview publicada (commit \`${targetShortSha}\`).`;
+            } else {
+              let baseRef = previousRelease.tag_name;
+              const shaMatch = previousRelease.tag_name.match(/([0-9a-f]{7,40})$/);
+              if (shaMatch) {
+                baseRef = shaMatch[1];
+              }
+
+              try {
+                const log = execSync(
+                  `git log ${baseRef}..${targetSha} --pretty=format:"- %s (\`%h\`)" --no-merges`,
+                  { encoding: 'utf8' }
+                ).trim();
+
+                body += `### O que mudou desde [${previousRelease.tag_name}](${previousRelease.html_url})\n\n`;
+                body += log || '_Nenhuma alteração de commit detectada desde a build anterior._';
+              } catch (err) {
+                body += `Build gerada a partir do commit \`${targetShortSha}\` (anterior: ${previousRelease.tag_name}).`;
+              }
+            }
+
+            fs.writeFileSync('release_notes.md', body);
+
+      - name: Publish Preview Release
+        id: publish-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.PRERELEASE_TAG }}
+          target_commitish: ${{ env.TARGET_FULL_SHA }}
+          name: Preview ${{ env.PRERELEASE_VERSION_NAME }}
+          body_path: release_notes.md
+          prerelease: true
+          files: android/app/build/outputs/apk/preRelease/${{ env.PRERELEASE_APK_PREFIX }}-*.apk
+
+      - name: Check Discord Notification
+        id: discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_NIGHTLY_WEBHOOK }}
+        run: |
+          if [ -n "$DISCORD_WEBHOOK_URL" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify Discord
+        if: steps.discord.outputs.configured == 'true'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_NIGHTLY_WEBHOOK }}
+          RELEASE_URL: ${{ steps.publish-release.outputs.url }}
+        run: |
+          short_sha="${TARGET_SHORT_SHA}"
+          message="[${GITHUB_REPOSITORY}] New preview build published: \`${short_sha}\`"
+
+          payload=$(jq -n \
+            --arg title "$message" \
+            --arg url "$RELEASE_URL" \
+            '{
+              username: "GitHub",
+              avatar_url: "https://github.com/github.png",
+              embeds: [{
+                author: {
+                  name: "github-actions[bot]",
+                  icon_url: "https://github.com/github.png"
+                },
+                title: $title,
+                url: $url,
+                color: 3092790
+              }]
+            }')
+
+          curl --fail-with-body \
+            --request POST \
+            --header "Content-Type: application/json" \
+            --data "$payload" \
+            "$DISCORD_WEBHOOK_URL"
