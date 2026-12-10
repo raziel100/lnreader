@@ -46,7 +46,7 @@ const chunkChapterIds = (chapterIds: number[]) =>
 // #region Mutations
 
 /**
- * Insert or update chapters using Drizzle ORM
+- Insert or update chapters using Drizzle ORM
  */
 export const insertChapters = async (
   novelId: number,
@@ -83,6 +83,74 @@ export const insertChapters = async (
       scanlator: scanlatorStr,
     };
   });
+
+  const incomingPaths = new Set(rows.map(r => r.path));
+
+  // Reconciles chapters whose URL/path changed across plugin versions while
+  // keeping the same chapterNumber, preserving existing read/download state.
+  const existingChapters = await dbManager
+    .select({
+      id: chapterSchema.id,
+      path: chapterSchema.path,
+      name: chapterSchema.name,
+      chapterNumber: chapterSchema.chapterNumber,
+    })
+    .from(chapterSchema)
+    .where(eq(chapterSchema.novelId, novelId))
+    .all();
+
+  const existingByPath = new Set(existingChapters.map(c => c.path));
+  const orphanByChapterNumber = new Map<
+    number,
+    (typeof existingChapters)[number]
+  >();
+
+  for (const ch of existingChapters) {
+    if (
+      typeof ch.chapterNumber === 'number' &&
+      ch.chapterNumber > 0 &&
+      !incomingPaths.has(ch.path) &&
+      !orphanByChapterNumber.has(ch.chapterNumber)
+    ) {
+      orphanByChapterNumber.set(ch.chapterNumber, ch);
+    }
+  }
+
+  const pathMigrations: Array<{ id: number; oldPath: string; newPath: string }> =
+    [];
+
+  for (const row of rows) {
+    if (!existingByPath.has(row.path) && row.chapterNumber > 0) {
+      const candidate = orphanByChapterNumber.get(row.chapterNumber);
+      if (candidate) {
+        pathMigrations.push({
+          id: candidate.id,
+          oldPath: candidate.path,
+          newPath: row.path,
+        });
+        orphanByChapterNumber.delete(row.chapterNumber);
+        existingByPath.delete(candidate.path);
+        existingByPath.add(row.path);
+      }
+    }
+  }
+
+  if (pathMigrations.length) {
+    await dbManager.write(async tx => {
+      for (const migration of pathMigrations) {
+        await tx
+          .update(chapterSchema)
+          .set({ path: migration.newPath })
+          .where(
+            and(
+              eq(chapterSchema.id, migration.id),
+              eq(chapterSchema.novelId, novelId),
+            ),
+          )
+          .run();
+      }
+    });
+  }
 
   // Existing chapters only reach the Updates tab when renamed (e.g. a plugin
   // drops its "🔒" locked marker once the chapter becomes free). Metadata
@@ -222,12 +290,12 @@ export const markChaptersUnread = async (
 };
 
 /**
- * Runs bulk chapter updates with the per-row update trigger suspended.
+- Runs bulk chapter updates with the per-row update trigger suspended.
  *
- * The trigger recounts a novel's chapters once per changed row, which is
- * quadratic for large novels; callers must fix the affected aggregates
- * themselves. Uses `writeRaw` because Drizzle's op-sqlite transaction can
- * commit the DROP before an async body finishes.
+- The trigger recounts a novel's chapters once per changed row, which is
+- quadratic for large novels; callers must fix the affected aggregates
+- themselves. Uses `writeRaw` because Drizzle's op-sqlite transaction can
+- commit the DROP before an async body finishes.
  */
 export const withoutChapterUpdateTrigger = async (
   fn: (tx: Transaction) => Promise<void>,
@@ -610,11 +678,11 @@ export const getNovelChapters = async (
 };
 
 /**
- * Returns every chapter row for a novel.
+- Returns every chapter row for a novel.
  *
- * This is intentionally separate from getNovelChapters, whose default limit is
- * used to keep interactive screens responsive. Backup creation and migration
- * must never use a paginated UI query because doing so silently drops chapters.
+- This is intentionally separate from getNovelChapters, whose default limit is
+- used to keep interactive screens responsive. Backup creation and migration
+- must never use a paginated UI query because doing so silently drops chapters.
  */
 export const getAllNovelChapters = async (
   novelId: number,
@@ -651,7 +719,7 @@ export const getNovelChaptersSync = (
   );
 };
 /**
- * @deprecated, use getNovelChapters with whereConditions instead
+- @deprecated, use getNovelChapters with whereConditions instead
  */
 export const getUnreadNovelChapters = async (
   novelId: number,
@@ -663,7 +731,7 @@ export const getUnreadNovelChapters = async (
       and(eq(chapterSchema.novelId, novelId), eq(chapterSchema.unread, true)),
     );
 /**
- * @deprecated, use getNovelChapters with whereConditions instead
+- @deprecated, use getNovelChapters with whereConditions instead
  */
 export const getAllUndownloadedChapters = async (
   novelId: number,
@@ -679,7 +747,7 @@ export const getAllUndownloadedChapters = async (
     )
     .orderBy(asc(castInt(chapterSchema.page)), asc(chapterSchema.position));
 /**
- * @deprecated, use getNovelChapters with whereConditions instead
+- @deprecated, use getNovelChapters with whereConditions instead
  */
 export const getAllUndownloadedAndUnreadChapters = async (
   novelId: number,
