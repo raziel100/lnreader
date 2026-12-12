@@ -84,42 +84,67 @@ export const insertChapters = async (
     };
   });
 
-  // Existing chapters only reach the Updates tab when renamed (e.g. a plugin
-  // drops its "🔒" locked marker once the chapter becomes free). Metadata
-  // changes (release time, position, page, number) never touch updatedTime.
-  let renamedPaths: string[] = [];
-  if (options?.touchUpdatedTime) {
-    const storedNames = new Map(
-      (
-        await dbManager
-          .select({ path: chapterSchema.path, name: chapterSchema.name })
-          .from(chapterSchema)
-          .where(eq(chapterSchema.novelId, novelId))
-          .all()
-      ).map(c => [c.path, c.name]),
-    );
-    renamedPaths = rows
-      .filter(
-        r => storedNames.has(r.path) && storedNames.get(r.path) !== r.name,
-      )
-      .map(r => r.path);
+  const incomingPaths = new Set(rows.map(r => r.path));
+
+  // Reconciles chapters whose URL/path changed across plugin versions while
+  // keeping the same chapterNumber, preserving existing read/download state.
+  const existingChapters = await dbManager
+    .select({
+      id: chapterSchema.id,
+      path: chapterSchema.path,
+      name: chapterSchema.name,
+      chapterNumber: chapterSchema.chapterNumber,
+    })
+    .from(chapterSchema)
+    .where(eq(chapterSchema.novelId, novelId))
+    .all();
+
+  const existingByPath = new Set(existingChapters.map(c => c.path));
+  const orphanByChapterNumber = new Map<
+    number,
+    (typeof existingChapters)[number]
+  >();
+
+  for (const ch of existingChapters) {
+    if (
+      typeof ch.chapterNumber === 'number' &&
+      ch.chapterNumber > 0 &&
+      !incomingPaths.has(ch.path) &&
+      !orphanByChapterNumber.has(ch.chapterNumber)
+    ) {
+      orphanByChapterNumber.set(ch.chapterNumber, ch);
+    }
   }
 
-  // Mark renames before the upsert: if the process dies in between, the next
-  // update still sees the old name and marks it again.
-  if (renamedPaths.length) {
+  const pathMigrations: Array<{ id: number; oldPath: string; newPath: string }> =
+    [];
+
+  for (const row of rows) {
+    if (!existingByPath.has(row.path) && row.chapterNumber > 0) {
+      const candidate = orphanByChapterNumber.get(row.chapterNumber);
+      if (candidate) {
+        pathMigrations.push({
+          id: candidate.id,
+          oldPath: candidate.path,
+          newPath: row.path,
+        });
+        orphanByChapterNumber.delete(row.chapterNumber);
+        existingByPath.delete(candidate.path);
+        existingByPath.add(row.path);
+      }
+    }
+  }
+
+  if (pathMigrations.length) {
     await dbManager.write(async tx => {
-      for (let i = 0; i < renamedPaths.length; i += CHAPTER_ID_BATCH_SIZE) {
+      for (const migration of pathMigrations) {
         await tx
           .update(chapterSchema)
-          .set({ updatedTime: nowSql })
+          .set({ path: migration.newPath })
           .where(
             and(
+              eq(chapterSchema.id, migration.id),
               eq(chapterSchema.novelId, novelId),
-              inArray(
-                chapterSchema.path,
-                renamedPaths.slice(i, i + CHAPTER_ID_BATCH_SIZE),
-              ),
             ),
           )
           .run();
